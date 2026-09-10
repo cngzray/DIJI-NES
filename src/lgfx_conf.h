@@ -106,7 +106,7 @@ public:
       cfg.dummy_read_pixel =     8;  // 读取像素前的假读位数量
       cfg.dummy_read_bits  =     1;  // 读取非像素数据前的虚拟读取位数
       cfg.readable         =  true;  // 如果可以读取数据，则设置为true。
-      cfg.invert           = true;   // 设定 是否反色，有些屏幕需要设置这个值才能获取正确的颜色
+      cfg.invert           = false;   // 设定 是否反色，有些屏幕需要设置这个值才能获取正确的颜色
       cfg.rgb_order        = false;  // true 为 RGB false 为 BGR
       cfg.dlen_16bit       = false;  // 如果面板在16位并行或SPI中以16位单位传输数据长度，则设置为true。
       cfg.bus_shared       = false;  // SDカー如果与SD卡共享总线，则设置为true（总线控制由drawJpgFile等执行）。

@@ -14,6 +14,14 @@
 #include "driver/i2s.h"
 #include "esp_err.h"
 #include "esp_timer.h"
+// BLE 游戏手柄开关（设为 false 可彻底关闭 BLE 用于调试）
+#ifndef ENABLE_BLE_GAMEPAD
+#define ENABLE_BLE_GAMEPAD true
+#endif
+
+#if ENABLE_BLE_GAMEPAD
+#include "gamepad.h"
+#endif
 
 // 串口调试开关
 #ifndef ENABLE_DEBUG_SERIAL
@@ -132,6 +140,9 @@ static bool gameJustEntered = false;
 // 游戏暂停状态 - APU 任务使用
 static volatile bool gameRunning = false;
 static bool sdCardAvailable = false;  // SD 卡是否可用
+#if ENABLE_BLE_GAMEPAD
+static bool bleScanStarted = false;    // BLE 手柄扫描是否已启动
+#endif
 
 // 帧同步
 const uint32_t FRAME_TIME_US = 16667;  // ~60 FPS (1000000 / 60)
@@ -155,6 +166,9 @@ struct ButtonState {
     uint8_t START = 0;
     uint8_t SELECT = 0;
 } buttons;
+
+// 连发 (Turbo) 计数器: 每帧递增, 0-3 循环, 0-1 时激活连发按键 (50% 占空比, ~15Hz)
+static uint8_t turboCounter = 0;
 
 // ================ 函数前向声明 ================
 void updateButtons();
@@ -216,11 +230,11 @@ void initializeScreen() {
     tft.setTextSize(1);
     tft.setCursor(0, 0);
     
-    // 分配双缓冲（用于无撕裂推屏）
+    // 分配双缓冲（PSRAM，释放内部 SRAM 给 BLE）
     for (int i = 0; i < 2; i++) {
         frame_buf[i] = (uint16_t*)heap_caps_malloc(
             SCREEN_WIDTH * SCREEN_HEIGHT * sizeof(uint16_t),
-            MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL
+            MALLOC_CAP_SPIRAM  // 仅 PSRAM，不加 MALLOC_CAP_DMA 避免强制内部 SRAM
         );
         if (frame_buf[i]) {
             memset(frame_buf[i], 0, SCREEN_WIDTH * SCREEN_HEIGHT * sizeof(uint16_t));
@@ -229,7 +243,7 @@ void initializeScreen() {
 
     display_crop_buf = (uint16_t*)heap_caps_malloc(
         DISPLAY_WIDTH * DISPLAY_BLOCK_LINES * sizeof(uint16_t),
-        MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL
+        MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL  // DMA 缓存必须用内部 SRAM（仅 8KB）
     );
 }
 
@@ -416,16 +430,75 @@ void initializeButtons() {
     pinMode(SELECT_BUTTON, INPUT_PULLUP);
 }
 
+// 从 GPIO 方向键计算 HAT 值，参考 BLE 手柄的复合键映射
+static uint8_t getGpioHat() {
+    bool up    = !digitalRead(UP_BUTTON);
+    bool down  = !digitalRead(DOWN_BUTTON);
+    bool left  = !digitalRead(LEFT_BUTTON);
+    bool right = !digitalRead(RIGHT_BUTTON);
+
+    if (up && right)        return HAT_UP_RT;
+    if (down && right)      return HAT_DN_RT;
+    if (down && left)       return HAT_DN_LT;
+    if (up && left)         return HAT_UP_LT;
+    if (up)                 return HAT_UP;
+    if (down)               return HAT_DOWN;
+    if (left)               return HAT_LEFT;
+    if (right)              return HAT_RIGHT;
+    return HAT_NONE;
+}
+
 void updateButtons() {
     // 直接读取按键状态 (INPUT_PULLUP: 按下=0, 松开=1)
     buttons.A      = !digitalRead(A_BUTTON);
     buttons.B      = !digitalRead(B_BUTTON);
-    buttons.LEFT   = !digitalRead(LEFT_BUTTON);
-    buttons.RIGHT  = !digitalRead(RIGHT_BUTTON);
-    buttons.UP     = !digitalRead(UP_BUTTON);
-    buttons.DOWN   = !digitalRead(DOWN_BUTTON);
     buttons.START  = !digitalRead(START_BUTTON);
     buttons.SELECT = !digitalRead(SELECT_BUTTON);
+
+    // 方向键：通过 GPIO HAT 值映射，支持 8 方向（含 4 个斜方向）
+    uint8_t gpioHat = getGpioHat();
+    buttons.UP    = (gpioHat == HAT_UP    || gpioHat == HAT_UP_RT  || gpioHat == HAT_UP_LT)  ? 1 : 0;
+    buttons.DOWN  = (gpioHat == HAT_DOWN  || gpioHat == HAT_DN_RT  || gpioHat == HAT_DN_LT)  ? 1 : 0;
+    buttons.LEFT  = (gpioHat == HAT_LEFT  || gpioHat == HAT_UP_LT  || gpioHat == HAT_DN_LT)  ? 1 : 0;
+    buttons.RIGHT = (gpioHat == HAT_RIGHT || gpioHat == HAT_UP_RT  || gpioHat == HAT_DN_RT)  ? 1 : 0;
+
+#if ENABLE_BLE_GAMEPAD
+    // 合并 BLE 游戏手柄输入（手柄 + GPIO 按键同时生效）
+    static constexpr int16_t ANALOG_THRESHOLD = 64;  // 摇杆死区阈值
+
+    // D-Pad 或左摇杆 → 方向键（与 GPIO HAT 值合并，任一来源按下即生效）
+    if (g_hat == HAT_UP     || g_hat == HAT_UP_RT  || g_hat == HAT_UP_LT  ||
+        g_axisLY < -ANALOG_THRESHOLD) {
+        buttons.UP = 1;
+    }
+    if (g_hat == HAT_DOWN   || g_hat == HAT_DN_RT  || g_hat == HAT_DN_LT  ||
+        g_axisLY > ANALOG_THRESHOLD) {
+        buttons.DOWN = 1;
+    }
+    if (g_hat == HAT_LEFT   || g_hat == HAT_UP_LT  || g_hat == HAT_DN_LT  ||
+        g_axisLX < -ANALOG_THRESHOLD) {
+        buttons.LEFT = 1;
+    }
+    if (g_hat == HAT_RIGHT  || g_hat == HAT_UP_RT  || g_hat == HAT_DN_RT  ||
+        g_axisLX > ANALOG_THRESHOLD) {
+        buttons.RIGHT = 1;
+    }
+
+    // 按钮映射
+    if (g_btnCode & BTN_A)      buttons.A = 1;
+    if (g_btnCode & BTN_B)      buttons.B = 1;
+    if (g_btnCode & BTN_START)  buttons.START = 1;
+    if (g_btnCode & BTN_SELECT) buttons.SELECT = 1;
+
+    // 连发 (Turbo) 按键映射: X → A 连发, Y → B 连发
+    // turboCounter 每帧递增, 0-1 时激活 (~15Hz), 其余帧释放
+    if (g_btnCode & BTN_X) {
+        if (turboCounter < 2) buttons.A = 1;
+    }
+    if (g_btnCode & BTN_Y) {
+        if (turboCounter < 2) buttons.B = 1;
+    }
+#endif
 }
 
 // ================ 清除屏幕边缘，进入游戏前调用 ================
@@ -1178,6 +1251,22 @@ static void muteAudio() {
 // ================ 主程序 ================
 void setup() {
     initializeSerial();
+    
+    // 优先初始化 BLE（占用内部 SRAM），后续帧缓冲走 PSRAM
+#if ENABLE_BLE_GAMEPAD
+    NimBLEDevice::setSecurityAuth(true, false, true);
+    NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
+    NimBLEDevice::init("");
+    NimBLEDevice::setOwnAddrType(BLE_OWN_ADDR_PUBLIC);
+    NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+    
+    // 降低 NimBLE 主机任务优先级，避免抢占 NES
+    TaskHandle_t nimbleTask = xTaskGetHandle("nimble_host");
+    if (nimbleTask) {
+        vTaskPrioritySet(nimbleTask, 1);
+    }
+#endif
+    
     initializeScreen();
     initializeButtons();
     initializeSD();
@@ -1202,6 +1291,18 @@ void loop() {
     // 根据当前状态处理不同逻辑
     switch (currentState) {
         case STATE_MENU:
+            // 菜单显示时启动 BLE 手柄扫描（仅首次）
+#if ENABLE_BLE_GAMEPAD
+            if (!bleScanStarted) {
+                bleScanStarted = true;
+                xTaskCreatePinnedToCore([](void* arg) {
+                    vTaskDelay(pdMS_TO_TICKS(1000));
+                    g_bleManager = new MyBLEManager();
+                    g_bleManager->scanAndConnect();
+                    vTaskDelete(NULL);
+                }, "BLE_Scan", 8192, NULL, 1, NULL, 0);
+            }
+#endif
             handleMenuInput();
             delay(50);  // 菜单模式降低刷新率，节省资源
             return;
@@ -1214,7 +1315,7 @@ void loop() {
         case STATE_PLAYING:
             // 正常游戏逻辑
             if (gameJustEntered) {
-                clearScreenForGame();   // ⭐ 强制清左右黑边
+                clearScreenForGame();   // 强制清左右黑边
                 gameJustEntered = false;
             }
             break;
@@ -1227,6 +1328,9 @@ void loop() {
 
     // 更新按键输入
     updateButtons();
+    
+    // 连发计数器递增 (每帧递增, 0-3 循环)
+    turboCounter = (turboCounter + 1) & 0x03;
     
     // 检测 START + SELECT 组合键进入暂停菜单
     if (buttons.START && buttons.SELECT) {
